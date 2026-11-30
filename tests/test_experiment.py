@@ -716,7 +716,7 @@ class ExperimentTests(unittest.TestCase):
                 result = subprocess.run([str(launcher)], cwd=temp, capture_output=True, text=True, check=True)
                 actual = json.loads(result.stdout)
                 expected = ['--scheduler', str(work / 'scheduler.py'),
-                            '--output-dir', str(work.parent / 'internal_evals'), '--trace', str(TRACE.resolve())]
+                            '--output-dir', str(work / 'internal_evals'), '--trace', str(TRACE.resolve())]
                 if prototype:
                     expected.append('--prototype')
                 self.assertEqual(actual['args'], expected)

@@ -143,7 +143,8 @@ def write_evaluation_launcher(work, *, prototype=False, trace=TRACE):
     work = work.resolve()
     command = [sys.executable, '-m', 'src.evaluator',
                '--scheduler', str(work / 'scheduler.py'),
-               '--output-dir', str(work.parent / 'internal_evals'), '--trace', str(trace.resolve())]
+               # Inside the workspace: OpenCode ends a session when it is refused a read outside it.
+               '--output-dir', str(work / 'internal_evals'), '--trace', str(trace.resolve())]
     if prototype:
         command.append('--prototype')
     launcher = work / 'evaluate'
@@ -242,14 +243,14 @@ def sandbox_profile(directory, trace):
     stays open for the billing proxy and native web tools.
     """
     directory = directory.resolve()
-    work, state, internal = directory / 'workspace', directory / 'native-state', directory / 'internal_evals'
+    work, state = directory / 'workspace', directory / 'native-state'
     executable, _ = detect_opencode()
     reads = ['/System', '/Library', '/usr', '/opt/homebrew', '/dev', '/private/var/db/timezone',
              str(Path(sys.prefix).resolve()), str(Path(executable).resolve()), str(ROOT / 'src'),
-             str(work), str(state), str(internal)]
+             str(work), str(state)]
     trace = trace.resolve()
     literals = [str(trace)] + [str(p) for p in trace.parents] + [str(p) for p in Path(sys.executable).parents]
-    writes = [str(work), str(state), str(internal)]
+    writes = [str(work), str(state)]
     rules = ['(version 1)', '(deny default)', '(allow process*)', '(allow signal (target children))',
              '(allow sysctl-read)', '(allow mach-lookup)', '(allow file-read-metadata)',
              '(allow file-map-executable)', '(allow network*)', '(allow ipc-posix-shm-read-data)',
@@ -317,7 +318,6 @@ def generate_opencode(directory, prompt, model, timeout, accounting, *, prototyp
     # Each session gets fresh OpenCode state, so no session can read another's history.
     state = directory / 'native-state'
     state.mkdir()
-    (directory / 'internal_evals').mkdir(exist_ok=True)
     profile = sandbox_profile(directory, trace)
     cmd = ['/usr/bin/sandbox-exec', '-f', str(profile),
            executable, 'run', '--dir', str(work.resolve()), '--model', model, '--format', 'json']
