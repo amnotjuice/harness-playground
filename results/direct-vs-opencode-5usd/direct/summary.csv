@@ -1,0 +1,6 @@
+run,strict_best,test,rounds,valid,cost_usd,hours,model_calls
+rep1-direct,82.19,80.31,117,68,5.008,16.2,117
+rep2-direct,69.66,66.37,114,92,5.000,11.6,114
+rep3-direct,73.84,71.10,122,121,5.035,5.5,122
+rep4-direct,90.68,89.24,127,22,5.033,26.2,127
+rep5-direct,71.31,70.04,139,26,5.008,26.2,139

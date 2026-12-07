@@ -1,0 +1,6 @@
+run,strict_best,test,rounds,valid,cost_usd,hours,model_calls
+rep1-opencode-fixed,53.88,52.66,12,10,5.017,6.5,508
+rep2-opencode,54.01,52.90,14,12,5.004,7.7,518
+rep3-opencode-r2,53.81,52.60,13,12,5.006,6.5,523
+rep4-opencode,56.23,54.99,15,14,5.005,7.7,527
+rep5-opencode,56.24,54.95,26,20,5.006,15.5,599
