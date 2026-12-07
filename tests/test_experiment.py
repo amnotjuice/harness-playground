@@ -513,6 +513,53 @@ class ExperimentTests(unittest.TestCase):
             seen = json.loads((directory / 'workspace/seen.json').read_text())
             self.assertEqual(seen, {'agents': False, 'test_trace': False, 'readme': False, 'home': False})
 
+    def test_opencode_without_self_tests_cannot_reach_the_simulator(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            cli = base / 'fake-opencode'
+            probes = {'train_trace': str(TRACE), 'evaluator': str(ROOT / 'src/evaluator.py'),
+                      'config': str(ROOT / 'src/opencode.json')}
+            cli.write_text('#!/usr/bin/python3\nimport json, os\n'
+                           f'probes = {probes!r}\nseen = {{}}\n'
+                           'for name, path in probes.items():\n'
+                           '    try:\n        open(path).read(1); seen[name] = True\n'
+                           '    except OSError:\n        seen[name] = False\n'
+                           'seen["evaluate"] = os.path.exists("evaluate")\n'
+                           'open("seen.json", "w").write(json.dumps(seen))\n')
+            cli.chmod(0o755)
+            directory = base / 'attempt'
+            directory.mkdir()
+            (directory / 'scheduler.py').write_text((ROOT / 'src/seed.py').read_text())
+            with patch('src.generators.detect_opencode', return_value=(str(cli), '--model --format')):
+                generators.generate_opencode(directory, 'task', 'fake', 10, {}, prototype=True, self_test=False)
+            seen = json.loads((directory / 'workspace/seen.json').read_text())
+            self.assertEqual(seen, {'train_trace': False, 'evaluator': False, 'config': True, 'evaluate': False})
+            self.assertNotIn('./evaluate', (directory / 'prompt.txt').read_text())
+
+    def test_direct_patch_applies_to_parent_and_rejects_mismatch(self):
+        from unittest.mock import Mock
+        seed = (ROOT / 'src/seed.py').read_text()
+        good = ('*** Begin Patch\n*** Update File: scheduler.py\n@@\n'
+                '-    s.waiting_queue.extend(requeue_pipelines)\n+    s.waiting_queue.extend(requeue_pipelines)  # kept\n'
+                '*** End Patch')
+        for text, valid in ((good, True), (good.replace('requeue_pipelines)\n+', 'missing)\n+'), False)):
+            response = Mock()
+            response.model_dump.return_value = {'test_fixture': True}
+            response.choices = [Mock(message=Mock(content=text))]
+            response.usage = Mock(prompt_tokens=10, completion_tokens=20)
+            with tempfile.TemporaryDirectory() as temp, \
+                 patch('litellm.completion', return_value=response), \
+                 patch('litellm.completion_cost', return_value=.01):
+                directory = Path(temp)
+                (directory / 'scheduler.py').write_text(seed)
+                if valid:
+                    generators.generate_direct(directory, 'context', 'fake', 1, {}, output='patch')
+                    self.assertIn('# kept', (directory / 'scheduler.py').read_text())
+                    self.assertIn('apply_patch block', (directory / 'prompt.txt').read_text())
+                else:
+                    with self.assertRaises(ValueError):
+                        generators.generate_direct(directory, 'context', 'fake', 1, {}, output='patch')
+
     def test_opencode_session_cut_at_target_keeps_its_edit(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)

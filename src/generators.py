@@ -118,13 +118,26 @@ def build_prompt(code, evaluation):
     return system.rstrip() + '\n\n' + get_iteration_feedback_prompt(code, evaluation)
 
 
-def render_direct_prompt(prompt):
-    return prompt + '\n## Delivery\nReturn ONLY the complete Python scheduler code. No Markdown fences or prose outside the code.\n'
+def render_direct_prompt(prompt, *, output='full'):
+    if output == 'full':
+        return prompt + '\n## Delivery\nReturn ONLY the complete Python scheduler code. No Markdown fences or prose outside the code.\n'
+    # Patch delivery (archived 2026-11-16 Direct patch study): edit the parent instead of rewriting it.
+    return prompt + ('\n## Delivery\nReturn ONLY an apply_patch block updating the supplied parent as scheduler.py. '
+                     'Begin with *** Begin Patch, then *** Update File: scheduler.py; '
+                     'use @@ hunks with unchanged lines prefixed by a space, removed lines by -, '
+                     'and added lines by +; finish with *** End Patch. '
+                     'Context must match the supplied parent exactly. You may make any changes, '
+                     'including replacing the whole file. No Markdown fences or prose outside the patch.\n')
 
 
-def render_opencode_prompt(prompt, *, prototype=False, timeout=None):
+def render_opencode_prompt(prompt, *, prototype=False, timeout=None, self_test=True):
     if timeout is None:
         timeout = default_agent_timeout(prototype)
+    if not self_test:
+        return prompt + '''\n## Delivery
+Edit scheduler.py. This session has no evaluator: the scheduler cannot be executed here.
+Leave the final policy in scheduler.py for independent evaluation.
+'''
     return prompt + f'''\n## Delivery
 Edit scheduler.py. You may test and revise it within this session's
 {timeout:g}-second limit by running:
@@ -211,11 +224,20 @@ def call_llm(directory, prompt, model, timeout, accounting, *, reasoning_effort=
     return raw
 
 
-def generate_direct(directory, prompt, model, timeout, accounting):
-    raw = call_llm(directory, render_direct_prompt(prompt), model, timeout, accounting,
+def generate_direct(directory, prompt, model, timeout, accounting, *, output='full'):
+    parent = (directory / 'scheduler.py').read_text() if output == 'patch' else None
+    raw = call_llm(directory, render_direct_prompt(prompt, output=output), model, timeout, accounting,
                    reasoning_effort=os.getenv('DIRECT_REASONING_EFFORT'))
-    match = re.search(r'```(?:python)?\s*\n(.*?)```', raw, re.DOTALL)
-    code = match.group(1).strip() if match else raw.strip()
+    if output == 'patch':
+        from .patching import apply_scheduler_patch
+        match = re.search(r'```(?:diff|patch)?\s*\n(.*?)```', raw, re.DOTALL)
+        patch_text = match.group(1).strip() if match else raw.strip()
+        (directory / 'patch.txt').write_text(patch_text + '\n')
+        # A patch that does not apply is an invalid candidate (ValueError), like unparsable code.
+        code = apply_scheduler_patch(parent, patch_text).rstrip('\n')
+    else:
+        match = re.search(r'```(?:python)?\s*\n(.*?)```', raw, re.DOTALL)
+        code = match.group(1).strip() if match else raw.strip()
     (directory / 'scheduler.py').write_text(code + '\n')
     validate_code(code)
 
@@ -234,7 +256,7 @@ def opencode_environment(state=ROOT / '.tools/state'):
     return env
 
 
-def sandbox_profile(directory, trace):
+def sandbox_profile(directory, trace, *, self_test=True):
     """Deny-by-default macOS sandbox from the archived native drivers.
 
     The session may read system files, the interpreter, OpenCode, the shared source, the
@@ -250,6 +272,12 @@ def sandbox_profile(directory, trace):
              str(work), str(state)]
     trace = trace.resolve()
     literals = [str(trace)] + [str(p) for p in trace.parents] + [str(p) for p in Path(sys.executable).parents]
+    if not self_test:
+        # Without self-tests the session cannot read the simulator, its interpreter or the workload.
+        blocked = {'/opt/homebrew', str(Path(sys.prefix).resolve()), str(ROOT / 'src')}
+        reads = [p for p in reads if p not in blocked]
+        # OpenCode still needs its configuration and to list the workspace's parent directories.
+        literals = [str(ROOT / 'src/opencode.json')] + [str(p) for p in directory.parents]
     writes = [str(work), str(state)]
     rules = ['(version 1)', '(deny default)', '(allow process*)', '(allow signal (target children))',
              '(allow sysctl-read)', '(allow mach-lookup)', '(allow file-read-metadata)',
@@ -303,22 +331,23 @@ def parse_opencode_usage(stdout):
             'errors': errors, 'step_usage': list(steps.values())}
 
 
-def generate_opencode(directory, prompt, model, timeout, accounting, *, prototype=False, trace=TRACE):
-    rendered = render_opencode_prompt(prompt, prototype=prototype, timeout=timeout)
+def generate_opencode(directory, prompt, model, timeout, accounting, *, prototype=False, trace=TRACE, self_test=True):
+    rendered = render_opencode_prompt(prompt, prototype=prototype, timeout=timeout, self_test=self_test)
     (directory / 'prompt.txt').write_text(rendered)
     executable, help_text = detect_opencode()
     (directory / 'opencode-help.txt').write_text(help_text)
     # Separate the agent's mutable workspace from the immutable evaluation artifacts.
     work = directory / 'workspace'
     work.mkdir()
-    write_evaluation_launcher(work, prototype=prototype, trace=trace)
+    if self_test:
+        write_evaluation_launcher(work, prototype=prototype, trace=trace)
     original = (directory / 'scheduler.py').read_text()
     (work / 'scheduler.py').write_text(original)
     (work / 'task.md').write_text(rendered)
     # Each session gets fresh OpenCode state, so no session can read another's history.
     state = directory / 'native-state'
     state.mkdir()
-    profile = sandbox_profile(directory, trace)
+    profile = sandbox_profile(directory, trace, self_test=self_test)
     cmd = ['/usr/bin/sandbox-exec', '-f', str(profile),
            executable, 'run', '--dir', str(work.resolve()), '--model', model, '--format', 'json']
     if os.getenv('OPENCODE_VARIANT'):

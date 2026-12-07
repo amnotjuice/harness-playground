@@ -112,10 +112,13 @@ def run_arm(arm, args, summary, save, *, generator=None, selector='best', accoun
                     (directory / 'prompt.txt').write_text(prompt)
                     generation_usage['estimated_cost_usd'] = None
                     if generator == 'direct':
-                        generate_direct(directory, prompt, model, args.timeout, generation_usage)
+                        # Treatment options are passed only when set, so the default call is unchanged.
+                        options = {'output': 'patch'} if getattr(args, 'direct_output', 'full') == 'patch' else {}
+                        generate_direct(directory, prompt, model, args.timeout, generation_usage, **options)
                     else:
                         generate_opencode(directory, prompt, model, args.agent_timeout, generation_usage,
-                                          prototype=args.prototype, trace=args.trace)
+                                          prototype=args.prototype, trace=args.trace,
+                                          **({'self_test': False} if getattr(args, 'self_test', 'on') == 'off' else {}))
             except (SyntaxError, ValueError, TimeoutError) as exc:
                 # Invalid/missing candidate code or a deadline consumes an attempt.
                 error = f'{type(exc).__name__}: {exc}'
@@ -236,7 +239,7 @@ def run_arm(arm, args, summary, save, *, generator=None, selector='best', accoun
 # Explicit allowlist: capture research inputs, never .env or credentials.
 SNAPSHOT_FILES = ['src/' + name for name in [
     '__init__.py', 'run.py', 'config.py', 'evaluator.py', 'worker.py', 'generators.py',
-    'seed.py', 'analysis.py', 'selection.py', 'accounting.py', 'opencode.json',
+    'seed.py', 'analysis.py', 'selection.py', 'accounting.py', 'patching.py', 'opencode.json',
     'prompts/system.md', 'prompts/context.md', 'prompts/selection.md']] + ['pyproject.toml', 'uv.lock']
 
 
@@ -292,6 +295,10 @@ def main():
     parser.add_argument('--agent-timeout', type=float, default=None,
                         help='OpenCode session seconds; default: --timeout plus two full evaluator timeout budgets')
     parser.add_argument('--output', type=Path, default=None, help='default: a fresh timestamped directory under runs/')
+    parser.add_argument('--direct-output', choices=['full', 'patch'], default='full',
+                        help='Direct delivery: complete scheduler (default) or a patch to the parent')
+    parser.add_argument('--self-test', choices=['on', 'off'], default='on',
+                        help='OpenCode may run ./evaluate (default); off removes the evaluator and simulator access')
     parser.add_argument('--resume', action='store_true',
                         help='continue the interrupted run in --output from its saved state, with unchanged settings and source')
     args = parser.parse_args()
@@ -343,8 +350,10 @@ def main():
         changed = [name for name in saved['sha256'] if current.get(name) != saved['sha256'][name]]
         settings = {'mode': args.mode, 'selector': args.selector, 'iterations': args.iterations,
                     'budget_usd_per_arm': args.budget_usd, 'prototype': args.prototype,
-                    'direct_timeout_seconds': args.timeout, 'agent_timeout_seconds': args.agent_timeout}
-        changed += [key for key, value in settings.items() if saved[key] != value]
+                    'direct_timeout_seconds': args.timeout, 'agent_timeout_seconds': args.agent_timeout,
+                    'direct_output': args.direct_output, 'self_test': args.self_test}
+        defaults = {'direct_output': 'full', 'self_test': 'on'}  # runs recorded before these options
+        changed += [key for key, value in settings.items() if saved.get(key, defaults.get(key)) != value]
         if changed:
             parser.error(f'Cannot resume; changed since the run started: {", ".join(changed)}')
         summary = json.loads((args.output / 'results.json').read_text())
@@ -367,6 +376,7 @@ def main():
                    'test_trace': args.test_trace.name if args.test_trace else None,
                    'test_trace_sha256': hashlib.sha256(args.test_trace.read_bytes()).hexdigest() if args.test_trace else None,
                    'direct_timeout_seconds': args.timeout, 'agent_timeout_seconds': args.agent_timeout,
+                   'direct_output': args.direct_output, 'self_test': args.self_test,
                    'direct_reasoning_effort': os.getenv('DIRECT_REASONING_EFFORT') or None,
                    'opencode_variant': os.getenv('OPENCODE_VARIANT') or None,
                    'models': {name: os.getenv('DIRECT_MODEL' if g == 'direct' else 'OPENCODE_MODEL', '')
