@@ -134,8 +134,10 @@ def render_opencode_prompt(prompt, *, prototype=False, timeout=None, self_test=T
     if timeout is None:
         timeout = default_agent_timeout(prototype)
     if not self_test:
-        return prompt + '''\n## Delivery
-Edit scheduler.py. This session has no evaluator: the scheduler cannot be executed here.
+        # Same Delivery minus the self-test instructions; the time limit stays stated.
+        return prompt + f'''\n## Delivery
+Edit scheduler.py within this session's {timeout:g}-second limit.
+This session has no evaluator: the scheduler cannot be executed here.
 Leave the final policy in scheduler.py for independent evaluation.
 '''
     return prompt + f'''\n## Delivery
