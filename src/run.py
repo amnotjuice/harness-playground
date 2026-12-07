@@ -112,13 +112,12 @@ def run_arm(arm, args, summary, save, *, generator=None, selector='best', accoun
                     (directory / 'prompt.txt').write_text(prompt)
                     generation_usage['estimated_cost_usd'] = None
                     if generator == 'direct':
-                        # Treatment options are passed only when set, so the default call is unchanged.
-                        options = {'output': 'patch'} if getattr(args, 'direct_output', 'full') == 'patch' else {}
-                        generate_direct(directory, prompt, model, args.timeout, generation_usage, **options)
+                        generate_direct(directory, prompt, model, args.timeout, generation_usage,
+                                        output=getattr(args, 'direct_output', 'full'))
                     else:
                         generate_opencode(directory, prompt, model, args.agent_timeout, generation_usage,
                                           prototype=args.prototype, trace=args.trace,
-                                          **({'self_test': False} if getattr(args, 'self_test', 'on') == 'off' else {}))
+                                          self_test=getattr(args, 'self_test', 'on') == 'on')
             except (SyntaxError, ValueError, TimeoutError) as exc:
                 # Invalid/missing candidate code or a deadline consumes an attempt.
                 error = f'{type(exc).__name__}: {exc}'
@@ -352,8 +351,7 @@ def main():
                     'budget_usd_per_arm': args.budget_usd, 'prototype': args.prototype,
                     'direct_timeout_seconds': args.timeout, 'agent_timeout_seconds': args.agent_timeout,
                     'direct_output': args.direct_output, 'self_test': args.self_test}
-        defaults = {'direct_output': 'full', 'self_test': 'on'}  # runs recorded before these options
-        changed += [key for key, value in settings.items() if saved.get(key, defaults.get(key)) != value]
+        changed += [key for key, value in settings.items() if saved.get(key) != value]
         if changed:
             parser.error(f'Cannot resume; changed since the run started: {", ".join(changed)}')
         summary = json.loads((args.output / 'results.json').read_text())

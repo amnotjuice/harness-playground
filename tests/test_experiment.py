@@ -33,7 +33,7 @@ class ExperimentTests(unittest.TestCase):
             args = argparse.Namespace(output=Path(temp), trace=TRACE, iterations=3,
                                       prototype=True, budget_usd=2, timeout=1, agent_timeout=2)
             summary = {'arms': {}}
-            def generate(directory, prompt, model, timeout, usage):
+            def generate(directory, prompt, model, timeout, usage, **kwargs):
                 usage.update(estimated_cost_usd=.2, observed_cost_usd=.2, model_invocations=1)
             with patch.dict(os.environ, {'DIRECT_MODEL': 'fake'}), \
                  patch.object(run, 'build_prompt', return_value='task'), \
@@ -325,7 +325,7 @@ class ExperimentTests(unittest.TestCase):
                 args = argparse.Namespace(output=Path(temp), trace=TRACE, iterations=4, prototype=True,
                                           budget_usd=1.0, timeout=1, agent_timeout=2)
                 summary = {'arms': {}}
-                def generate(directory, prompt, model, timeout, usage):
+                def generate(directory, prompt, model, timeout, usage, **kwargs):
                     usage.update(estimated_cost_usd=cost, model_invocations=1)
                 with patch.dict('os.environ', {'DIRECT_MODEL': 'fake'}), \
                      patch.object(run, 'evaluate_scheduler', return_value={'ok': True, 'score': 10}), \
