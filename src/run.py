@@ -19,6 +19,20 @@ from .generators import build_prompt, detect_opencode, generate_direct, generate
 from .selection import SELECTOR_MAX_TOKENS, select_parent
 
 
+MODES = ['direct', 'opencode', 'both', 'openevolve', 'openevolve_agent']
+
+
+def model_settings(generator):
+    """(model, reasoning) from .env: one direct request per edit, or an OpenCode session."""
+    if generator in ('direct', 'openevolve'):
+        return os.getenv('DIRECT_MODEL', ''), os.getenv('DIRECT_REASONING_EFFORT')
+    return os.getenv('OPENCODE_MODEL', ''), os.getenv('OPENCODE_VARIANT')
+
+
+def model_variable(generator):
+    return 'DIRECT_MODEL' if generator in ('direct', 'openevolve') else 'OPENCODE_MODEL'
+
+
 def best_candidate(pool):
     valid = [c for c in pool if c['evaluation'].get('ok') and c['evaluation'].get('score') is not None]
     return min(valid, key=lambda c: c['evaluation']['score']) if valid else pool[0]
@@ -57,8 +71,7 @@ def run_arm(arm, args, summary, save, *, generator=None, selector='best', accoun
     generator = generator or arm
     pool = []
     arm_dir = args.output / 'candidates' / arm
-    model = os.getenv('DIRECT_MODEL' if generator == 'direct' else 'OPENCODE_MODEL', '')
-    reasoning = os.getenv('DIRECT_REASONING_EFFORT' if generator == 'direct' else 'OPENCODE_VARIANT')
+    model, reasoning = model_settings(generator)
     arm_summary = {'model': model, 'generator': generator, 'selector': selector,
                    'trajectory': [], 'stop_reason': 'iterations',
                    'known_cost_usd': 0.0, 'cost_complete': True, 'failed_attempts': 0}
@@ -94,7 +107,7 @@ def run_arm(arm, args, summary, save, *, generator=None, selector='best', accoun
                 accountant.set_context(arm, directory)
             try:
                 if not model:
-                    raise RuntimeError(f'Set {"DIRECT_MODEL" if generator == "direct" else "OPENCODE_MODEL"} in .env')
+                    raise RuntimeError(f'Set {model_variable(generator)} in .env')
                 remaining = None if args.budget_usd is None else args.budget_usd - arm_summary['known_cost_usd']
                 parent = select_parent(pool, arm_summary['trajectory'], directory, strategy=selector,
                                        generator=generator, model=model, reasoning_effort=reasoning,
@@ -239,6 +252,7 @@ def run_arm(arm, args, summary, save, *, generator=None, selector='best', accoun
 SNAPSHOT_FILES = ['src/' + name for name in [
     '__init__.py', 'run.py', 'config.py', 'evaluator.py', 'worker.py', 'generators.py',
     'seed.py', 'analysis.py', 'selection.py', 'accounting.py', 'patching.py', 'opencode.json',
+    'openevolve_arm.py', 'openevolve_eval.py',
     'prompts/system.md', 'prompts/context.md', 'prompts/selection.md']] + ['pyproject.toml', 'uv.lock']
 
 
@@ -271,7 +285,7 @@ def snapshot_experiment(output, trace=TRACE, test_trace=None):
     manifest = {
         'created_at_utc': datetime.now(timezone.utc).isoformat(),
         'python_version': sys.version,
-        'packages': {name: version(name) for name in ['eudoxia', 'litellm', 'python-dotenv']},
+        'packages': {name: version(name) for name in ['eudoxia', 'litellm', 'python-dotenv', 'openevolve']},
         'sha256': hashes,
     }
     return manifest
@@ -280,7 +294,9 @@ def snapshot_experiment(output, trace=TRACE, test_trace=None):
 def main():
     load_dotenv(ROOT / '.env')
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--mode', choices=['direct', 'opencode', 'both'], default=os.getenv('RUN_MODE', 'both'))
+    parser.add_argument('--mode', choices=MODES, default=os.getenv('RUN_MODE', 'both'),
+                        help='openevolve: OpenEvolve search, one direct request per edit; '
+                             'openevolve_agent: OpenEvolve search, one OpenCode session per edit')
     parser.add_argument('--selector', choices=['best', 'llm', 'compare'], default='best',
                         help='compare runs best and llm selectors with the same generator')
     parser.add_argument('--iterations', type=int, default=os.getenv('MAX_ITERATIONS', '3'), help='generated children per arm; 0 evaluates seeds only')
@@ -298,6 +314,8 @@ def main():
                         help='Direct delivery: complete scheduler (default) or a patch to the parent')
     parser.add_argument('--self-test', choices=['on', 'off'], default='on',
                         help='OpenCode may run ./evaluate (default); off removes the evaluator and simulator access')
+    parser.add_argument('--openevolve-islands', type=int, default=None,
+                        help='OpenEvolve arms: number of islands (default: OpenEvolve\'s 5)')
     parser.add_argument('--resume', action='store_true',
                         help='continue the interrupted run in --output from its saved state, with unchanged settings and source')
     args = parser.parse_args()
@@ -305,6 +323,11 @@ def main():
         parser.error('--resume requires --output')
     if args.selector == 'compare' and args.mode == 'both':
         parser.error('--selector compare requires one generator: --mode direct or opencode')
+    openevolve = args.mode.startswith('openevolve')
+    if openevolve and (args.selector != 'best' or args.resume):
+        parser.error('OpenEvolve arms choose their own parents and cannot be resumed')
+    if args.openevolve_islands is not None and (not openevolve or args.openevolve_islands < 1):
+        parser.error('--openevolve-islands needs an OpenEvolve mode and at least 1 island')
     args.trace = args.trace.resolve()
     if not args.trace.is_file():
         parser.error(f'Trace file does not exist: {args.trace}')
@@ -332,12 +355,12 @@ def main():
     arms = [name for name, _, _ in conditions]
     if args.iterations > 0:
         for arm in generators:
-            model = os.getenv('DIRECT_MODEL' if arm == 'direct' else 'OPENCODE_MODEL', '')
+            model = model_settings(arm)[0]
             if not model:
-                parser.error(f'Set the model for {arm} in {ROOT / ".env"}')
+                parser.error(f'Set {model_variable(arm)} for {arm} in {ROOT / ".env"}')
             if model.startswith('openai/') and not os.getenv('OPENAI_API_KEY'):
                 parser.error(f'Fill OPENAI_API_KEY in {ROOT / ".env"} before running')
-            if arm == 'opencode':
+            if arm in ('opencode', 'openevolve_agent'):
                 try:
                     detect_opencode()
                 except (RuntimeError, OSError, TimeoutError) as exc:
@@ -377,8 +400,8 @@ def main():
                    'direct_output': args.direct_output, 'self_test': args.self_test,
                    'direct_reasoning_effort': os.getenv('DIRECT_REASONING_EFFORT') or None,
                    'opencode_variant': os.getenv('OPENCODE_VARIANT') or None,
-                   'models': {name: os.getenv('DIRECT_MODEL' if g == 'direct' else 'OPENCODE_MODEL', '')
-                              for name, g, _ in conditions},
+                   'models': {name: model_settings(g)[0] for name, g, _ in conditions},
+                   'openevolve_islands': args.openevolve_islands,
                    'simulation_params': get_canonical_base_params(args.prototype),
                    'scales': SCALES, 'trace': args.trace.name, 'trace_source': str(args.trace),
                    'trace_sha256': hashlib.sha256(args.trace.read_bytes()).hexdigest(),
@@ -412,7 +435,13 @@ def main():
             args.resume = resume and arm in summary['arms']
             if args.resume and 'test' in summary['arms'][arm]:
                 continue
-            run_arm(arm, args, summary, save, generator=generator, selector=selector, accountant=accountant)
+            if generator.startswith('openevolve'):
+                from .openevolve_arm import run_openevolve_arm
+                model, reasoning = model_settings(generator)
+                run_openevolve_arm(arm, args, summary, save, model=model, reasoning=reasoning,
+                                   agent=generator == 'openevolve_agent', accountant=accountant)
+            else:
+                run_arm(arm, args, summary, save, generator=generator, selector=selector, accountant=accountant)
             if summary['arms'][arm]['stop_reason'] in ('harness_error', 'cost_unknown'):
                 break
     failed = any(a['stop_reason'] in ('generation_error', 'harness_error', 'seed_evaluation_failed', 'cost_unknown') for a in summary['arms'].values())

@@ -118,5 +118,26 @@ class AccountingTests(unittest.TestCase):
             self.assertEqual(provider.received, [])
 
 
+    def test_a_context_file_names_the_attempt_for_requests_from_another_process(self):
+        provider = FakeProvider([chat(0, 1000), chat(0, 1000)])
+        with tempfile.TemporaryDirectory() as temp:
+            accounting = Accounting(Path(temp), provider.url, 'k', {'gpt-6.1-sol': PRICES})
+            accounting.set_context('direct', Path(temp))
+            accounting.context_file = Path(temp) / 'context.json'
+            first, second = Path(temp) / '001', Path(temp) / '002'
+            with accounting.serve() as proxy:
+                # The file, not the in-process context, decides; no file means no request.
+                status, body = post(proxy)
+                self.assertEqual(status, 402)
+                self.assertIn(b'missing_request_context', body)
+                for attempt in (first, second):
+                    accounting.context_file.write_text(json.dumps({'arm': 'openevolve', 'directory': str(attempt)}))
+                    self.assertEqual(post(proxy)[0], 200)
+            for attempt in (first, second):
+                self.assertAlmostEqual(accounting.attempt_usage(attempt)['estimated_cost_usd'], 1000 * 10 / 1e6)
+            self.assertAlmostEqual(accounting.spent('openevolve'), 2 * 1000 * 10 / 1e6)
+            self.assertEqual(accounting.spent('direct'), 0)
+
+
 if __name__ == '__main__':
     unittest.main()

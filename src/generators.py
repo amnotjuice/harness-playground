@@ -18,15 +18,16 @@ def write_json(path, data):
     path.write_text(json.dumps(data, indent=2, allow_nan=False) + '\n')
 
 
-def get_iteration_feedback_prompt(scheduler_code, evaluation):
+def _number(value, suffix=''):
+    return f'{value:.4f}{suffix}' if isinstance(value, (int, float)) else 'n/a'
+
+
+def evaluation_diagnostics(evaluation):
+    """One candidate's evaluation: eligibility, aggregate score and per-scale results."""
     params = evaluation['params']
     results = evaluation['scale_results']
     scales = evaluation['scales']
-    penalty = 2 * params['max_job_seconds']
-
-    def number(value, suffix=''):
-        return f'{value:.4f}{suffix}' if isinstance(value, (int, float)) else 'n/a'
-
+    number = _number
     rows = []
     for scale in scales:
         r = results[str(scale)]
@@ -54,7 +55,20 @@ def get_iteration_feedback_prompt(scheduler_code, evaluation):
                 rows.append(f'| {priority} | {p["completed"]}/{p["arrived"]} | '
                             f'{number(p.get("mean_s"))} | {number(p.get("p99_s"))} |')
         rows.append('')
+    diagnostics = '\n'.join(rows)
+    return f'''Eligible: {evaluation['ok']}; aggregate score: {number(evaluation['score'], ' s')}.
+Per-priority mean/p99 below cover completed pipelines only; they exclude the
+unfinished penalty. n/a means unavailable, not zero.
 
+{diagnostics}
+'''
+
+
+def evaluation_rules(evaluation):
+    """The objective and simulation settings, which are the same for every candidate in a run."""
+    params = evaluation['params']
+    scales = evaluation['scales']
+    penalty = 2 * params['max_job_seconds']
     settings = (
         f'Trace: {evaluation["trace"]}; the same workload is used at every scale.\n'
         f'Scales: {", ".join(str(s) + "x" for s in scales)}; CPU and RAM scale together.\n'
@@ -65,13 +79,7 @@ def get_iteration_feedback_prompt(scheduler_code, evaluation):
         f'wall-clock timeout: {params["subprocess_timeout"]} s per scale.\n'
         f'Multiple operators per container: {params["multi_operator_containers"]}.'
     )
-    diagnostics = '\n'.join(rows)
-    return f'''## Improvement request
-
-Improve the supplied selected valid parent scheduler. Use its code and
-feedback to choose changes; both incremental improvements and redesigns are allowed.
-
-## Evaluation objective
+    return f'''## Evaluation objective
 
 Lower is better. For every arrived pipeline, latency is its actual end-to-end
 latency if completed, or {penalty:g} seconds if unfinished/failed
@@ -95,7 +103,16 @@ counts, and p99 are diagnostic information, not additional score terms.
 ## Evaluation settings
 
 {settings}
+'''
 
+
+def get_iteration_feedback_prompt(scheduler_code, evaluation):
+    return f'''## Improvement request
+
+Improve the supplied selected valid parent scheduler. Use its code and
+feedback to choose changes; both incremental improvements and redesigns are allowed.
+
+{evaluation_rules(evaluation)}
 ## Parent scheduler
 
 ```python
@@ -104,12 +121,7 @@ counts, and p99 are diagnostic information, not additional score terms.
 
 ## Parent evaluation
 
-Eligible: {evaluation['ok']}; aggregate score: {number(evaluation['score'], ' s')}.
-Per-priority mean/p99 below cover completed pipelines only; they exclude the
-unfinished penalty. n/a means unavailable, not zero.
-
-{diagnostics}
-'''
+{evaluation_diagnostics(evaluation)}'''
 
 
 def build_prompt(code, evaluation):
@@ -293,6 +305,69 @@ def sandbox_profile(directory, trace, *, self_test=True):
     return profile
 
 
+def _symlinks_along(path):
+    """(link, target) for every symlink met while resolving path, outermost first."""
+    links, current = [], Path(os.path.abspath(path))
+    for _ in range(40):
+        prefix = Path('/')
+        for part in current.parts[1:]:
+            prefix = prefix / part
+            if prefix.is_symlink():
+                target = os.readlink(prefix)
+                links.append((prefix, target))
+                current = Path(os.path.normpath(prefix.parent / target)) / current.relative_to(prefix)
+                break
+        else:
+            return links
+    return links
+
+
+def linux_sandbox_prefix(directory, trace, executable, *, self_test=True):
+    """bubblewrap equivalent of sandbox_profile, for Linux hosts.
+
+    The session sees system directories, the interpreter, OpenCode, the shared source, the
+    training workload and its own attempt (read-only, except its workspace and state). The
+    rest of the filesystem (other runs, the held-out workload, the repository) does not
+    exist inside the sandbox. The network stays shared for the billing proxy.
+    """
+    directory = directory.resolve()
+    work, state = directory / 'workspace', directory / 'native-state'
+    args = ['bwrap', '--die-with-parent', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp']
+    for path in ('/usr', '/bin', '/sbin', '/lib', '/lib64', '/lib32', '/etc'):
+        if os.path.islink(path):
+            args += ['--symlink', os.readlink(path), path]
+        elif os.path.isdir(path):
+            args += ['--ro-bind', path, path]
+    reads = [Path(executable).resolve()]
+    if self_test:
+        reads += [Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(), ROOT / 'src', trace.resolve()]
+    else:
+        # Without self-tests the session cannot read the simulator, its interpreter or the workload.
+        reads += [ROOT / 'src/opencode.json']
+    for path in dict.fromkeys(reads):
+        args += ['--ro-bind', str(path), str(path)]
+    if self_test:
+        # ./evaluate runs sys.executable by its unresolved path; recreate the symlinks along it
+        # (for example uv's cpython-3.14 -> cpython-3.14.9 directory) outside the bound trees.
+        for link, target in _symlinks_along(sys.executable):
+            if not any(link == r or r in link.parents for r in reads):
+                args += ['--symlink', target, str(link)]
+    if Path(executable).absolute() != reads[0]:
+        # A symlinked launcher (.tools/opencode) must exist at the path the command uses.
+        args += ['--ro-bind', str(reads[0]), str(Path(executable).absolute())]
+    for path in (work, state):
+        args += ['--bind', str(path), str(path)]
+    return args + ['--chdir', str(work)]
+
+
+def sandbox_prefix(directory, trace, executable, *, self_test=True):
+    if sys.platform == 'darwin':
+        return ['/usr/bin/sandbox-exec', '-f', str(sandbox_profile(directory, trace, self_test=self_test))]
+    if shutil.which('bwrap'):
+        return linux_sandbox_prefix(directory, trace, executable, self_test=self_test)
+    raise RuntimeError('No sandbox available: OpenCode sessions need macOS sandbox-exec or Linux bwrap')
+
+
 def detect_opencode():
     local = ROOT / '.tools/opencode'
     executable = str(local) if local.is_file() else shutil.which('opencode')
@@ -349,8 +424,7 @@ def generate_opencode(directory, prompt, model, timeout, accounting, *, prototyp
     # Each session gets fresh OpenCode state, so no session can read another's history.
     state = directory / 'native-state'
     state.mkdir()
-    profile = sandbox_profile(directory, trace, self_test=self_test)
-    cmd = ['/usr/bin/sandbox-exec', '-f', str(profile),
+    cmd = [*sandbox_prefix(directory, trace, executable, self_test=self_test),
            executable, 'run', '--dir', str(work.resolve()), '--model', model, '--format', 'json']
     if os.getenv('OPENCODE_VARIANT'):
         cmd += ['--variant', os.environ['OPENCODE_VARIANT']]

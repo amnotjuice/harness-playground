@@ -71,6 +71,9 @@ class Accounting:
         self.models = models          # {'gpt-6.1-sol': {'input': ..., 'output': ..., ...}}
         self.target = target          # per-arm dollars; None means no target
         self.context = None
+        # Set when requests come from another process (OpenEvolve's worker): that process
+        # writes the current {arm, directory} here before each attempt.
+        self.context_file = None
         self.lock = threading.RLock()
         (self.output / 'requests').mkdir(parents=True, exist_ok=True)
 
@@ -82,6 +85,12 @@ class Accounting:
         if any(v['estimated_cost_usd'] is None for v in values):
             return None
         return sum(v['estimated_cost_usd'] for v in values)
+
+    def current_context(self):
+        if self.context_file is not None:
+            path = Path(self.context_file)
+            return json.loads(path.read_text()) if path.exists() else None
+        return dict(self.context) if self.context is not None else None
 
     def set_context(self, arm, directory):
         with self.lock:
@@ -109,9 +118,9 @@ class Accounting:
             return self.deny('unsupported_endpoint')
         with self.lock:
             # One request at a time, so every admission sees the latest recorded cost.
-            if self.context is None:
+            context = self.current_context()
+            if context is None:
                 return self.deny('missing_request_context')
-            context = dict(self.context)
             try:
                 prices = self.models[json.loads(raw)['model'].removeprefix('openai/')]
             except (ValueError, KeyError):
