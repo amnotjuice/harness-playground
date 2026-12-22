@@ -1,6 +1,7 @@
 """Offline regression tests; fake generators/evaluations are used only in tests."""
 import argparse
 import os
+import time
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 import json
 import tempfile
@@ -797,3 +798,32 @@ class ExperimentTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SessionNotesTests(unittest.TestCase):
+    def test_default_prompt_has_no_notes_section(self):
+        self.assertEqual(generators.render_opencode_prompt('task', timeout=10),
+                         generators.render_opencode_prompt('task', timeout=10, notes=False))
+        self.assertNotIn('history.md', generators.render_opencode_prompt('task', timeout=10))
+        self.assertIn('notes.md', generators.render_opencode_prompt('task', timeout=10, notes=True))
+
+    def test_history_lists_self_test_scores_and_notes_in_order(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            seed, first = base / '000_seed', base / '001'
+            seed.mkdir()
+            (seed / 'eval.json').write_text(json.dumps({'ok': True, 'score': 705.0}))
+            for name, score in (('a', 70.0), ('b', None)):
+                d = first / 'workspace/internal_evals' / name
+                d.mkdir(parents=True)
+                (d / 'eval.json').write_text(json.dumps({'ok': score is not None, 'score': score}))
+                time.sleep(0.01)
+            (first / 'notes.md').write_text('RAM 64 GB start: 70.0, worse.')
+            rows = [{'iteration': 0, 'path': str(seed), 'parent': None, 'status': 'seed', 'score': 705.0},
+                    {'iteration': 1, 'path': str(first), 'parent': str(seed), 'status': 'improved', 'score': 69.0}]
+            history = generators.session_history(rows)
+            self.assertNotIn('Session 0', history)
+            self.assertIn('Parent score: 705.0000', history)
+            self.assertIn('./evaluate scores in order: 70.0000, invalid', history)
+            self.assertIn('Submitted: improved, score 69.0000', history)
+            self.assertIn('RAM 64 GB start: 70.0, worse.', history)

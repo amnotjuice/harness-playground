@@ -130,7 +130,38 @@ def render_direct_prompt(prompt, *, output='full'):
                      'including replacing the whole file. No Markdown fences or prose outside the patch.\n')
 
 
-def render_opencode_prompt(prompt, *, prototype=False, timeout=None, self_test=True):
+NOTES_PROMPT = '''
+## Earlier sessions
+history.md lists every earlier session of this search in order: its parent score,
+the score of each ./evaluate run, its submitted result, and the notes it wrote.
+Earlier sessions may have started from a different parent than yours.
+Before you finish, write notes.md: for each version you evaluated, the change,
+its key parameter values, its score, and what you concluded. Later sessions see these notes.
+'''
+
+
+def session_history(rows):
+    """Objective record of earlier OpenCode sessions plus the notes each one wrote."""
+    def number(value):
+        return 'n/a' if value is None else f'{value:.4f}'
+    parts = ['# Earlier sessions\n']
+    for row in rows:
+        if not row['iteration']:
+            continue
+        directory = Path(row['path'])
+        parent = json.loads((Path(row['parent']) / 'eval.json').read_text())['score'] if row['parent'] else None
+        tests = sorted((directory / 'workspace/internal_evals').glob('*/eval.json'), key=lambda p: p.stat().st_mtime)
+        scores = [json.loads(t.read_text()) for t in tests]
+        notes = directory / 'notes.md'
+        parts.append(f"## Session {row['iteration']}\n"
+                     f"Parent score: {number(parent)}\n"
+                     f"./evaluate scores in order: {', '.join(number(e['score']) if e['ok'] else 'invalid' for e in scores) or 'none'}\n"
+                     f"Submitted: {row['status']}, score {number(row['score'])}\n\n"
+                     + (notes.read_text().strip() if notes.exists() else '(no notes written)') + '\n')
+    return '\n'.join(parts)
+
+
+def render_opencode_prompt(prompt, *, prototype=False, timeout=None, self_test=True, notes=False):
     if timeout is None:
         timeout = default_agent_timeout(prototype)
     if not self_test:
@@ -140,6 +171,8 @@ Edit scheduler.py within this session's {timeout:g}-second limit.
 This session has no evaluator: the scheduler cannot be executed here.
 Leave the final policy in scheduler.py for independent evaluation.
 '''
+    if notes:
+        prompt += NOTES_PROMPT
     return prompt + f'''\n## Delivery
 Edit scheduler.py. You may test and revise it within this session's
 {timeout:g}-second limit by running:
@@ -333,8 +366,10 @@ def parse_opencode_usage(stdout):
             'errors': errors, 'step_usage': list(steps.values())}
 
 
-def generate_opencode(directory, prompt, model, timeout, accounting, *, prototype=False, trace=TRACE, self_test=True):
-    rendered = render_opencode_prompt(prompt, prototype=prototype, timeout=timeout, self_test=self_test)
+def generate_opencode(directory, prompt, model, timeout, accounting, *, prototype=False, trace=TRACE, self_test=True,
+                      history=None):
+    rendered = render_opencode_prompt(prompt, prototype=prototype, timeout=timeout, self_test=self_test,
+                                      notes=history is not None)
     (directory / 'prompt.txt').write_text(rendered)
     executable, help_text = detect_opencode()
     (directory / 'opencode-help.txt').write_text(help_text)
@@ -346,6 +381,8 @@ def generate_opencode(directory, prompt, model, timeout, accounting, *, prototyp
     original = (directory / 'scheduler.py').read_text()
     (work / 'scheduler.py').write_text(original)
     (work / 'task.md').write_text(rendered)
+    if history is not None:
+        (work / 'history.md').write_text(history)
     # Each session gets fresh OpenCode state, so no session can read another's history.
     state = directory / 'native-state'
     state.mkdir()
@@ -373,6 +410,9 @@ def generate_opencode(directory, prompt, model, timeout, accounting, *, prototyp
             os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
     accounting.update(parse_opencode_usage((directory / 'response.txt').read_text()))
+    if history is not None and (work / 'notes.md').is_file():
+        # Kept even when the session fails, so the next session's history includes it.
+        shutil.copyfile(work / 'notes.md', directory / 'notes.md')
     result = work / 'scheduler.py'
     if result.exists():
         shutil.copyfile(result, directory / 'scheduler.py')

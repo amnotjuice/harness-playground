@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 from .accounting import Accounting
 from .config import ROOT, EUDOXIA_REV, SCALES, TRACE, RESOURCE_TOLERANCE, default_agent_timeout, get_canonical_base_params
 from .evaluator import evaluate_scheduler
-from .generators import build_prompt, detect_opencode, generate_direct, generate_opencode, validate_code, write_json
+from .generators import build_prompt, detect_opencode, generate_direct, generate_opencode, session_history, validate_code, write_json
 from .selection import SELECTOR_MAX_TOKENS, select_parent
 
 
@@ -117,7 +117,9 @@ def run_arm(arm, args, summary, save, *, generator=None, selector='best', accoun
                     else:
                         generate_opencode(directory, prompt, model, args.agent_timeout, generation_usage,
                                           prototype=args.prototype, trace=args.trace,
-                                          self_test=getattr(args, 'self_test', 'on') == 'on')
+                                          self_test=getattr(args, 'self_test', 'on') == 'on',
+                                          history=(session_history(arm_summary['trajectory'])
+                                                   if getattr(args, 'session_notes', 'off') == 'on' else None))
             except (SyntaxError, ValueError, TimeoutError) as exc:
                 # Invalid/missing candidate code or a deadline consumes an attempt.
                 error = f'{type(exc).__name__}: {exc}'
@@ -298,6 +300,8 @@ def main():
                         help='Direct delivery: complete scheduler (default) or a patch to the parent')
     parser.add_argument('--self-test', choices=['on', 'off'], default='on',
                         help='OpenCode may run ./evaluate (default); off removes the evaluator and simulator access')
+    parser.add_argument('--session-notes', choices=['on', 'off'], default='off',
+                        help='OpenCode sees earlier sessions\' self-test scores and notes (history.md) and writes notes.md')
     parser.add_argument('--resume', action='store_true',
                         help='continue the interrupted run in --output from its saved state, with unchanged settings and source')
     args = parser.parse_args()
@@ -350,7 +354,8 @@ def main():
         settings = {'mode': args.mode, 'selector': args.selector, 'iterations': args.iterations,
                     'budget_usd_per_arm': args.budget_usd, 'prototype': args.prototype,
                     'direct_timeout_seconds': args.timeout, 'agent_timeout_seconds': args.agent_timeout,
-                    'direct_output': args.direct_output, 'self_test': args.self_test}
+                    'direct_output': args.direct_output, 'self_test': args.self_test,
+                    'session_notes': args.session_notes}
         changed += [key for key, value in settings.items() if saved.get(key) != value]
         if changed:
             parser.error(f'Cannot resume; changed since the run started: {", ".join(changed)}')
@@ -375,6 +380,7 @@ def main():
                    'test_trace_sha256': hashlib.sha256(args.test_trace.read_bytes()).hexdigest() if args.test_trace else None,
                    'direct_timeout_seconds': args.timeout, 'agent_timeout_seconds': args.agent_timeout,
                    'direct_output': args.direct_output, 'self_test': args.self_test,
+                   'session_notes': args.session_notes,
                    'direct_reasoning_effort': os.getenv('DIRECT_REASONING_EFFORT') or None,
                    'opencode_variant': os.getenv('OPENCODE_VARIANT') or None,
                    'models': {name: os.getenv('DIRECT_MODEL' if g == 'direct' else 'OPENCODE_MODEL', '')
