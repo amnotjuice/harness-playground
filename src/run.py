@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 from .accounting import Accounting
 from .config import ROOT, EUDOXIA_REV, SCALES, TRACE, RESOURCE_TOLERANCE, default_agent_timeout, get_canonical_base_params
 from .evaluator import evaluate_scheduler
-from .generators import build_prompt, detect_opencode, generate_direct, generate_opencode, validate_code, write_json
+from .generators import build_prompt, detect_opencode, generate_direct, generate_direct_loop, generate_opencode, validate_code, write_json
 from .selection import SELECTOR_MAX_TOKENS, select_parent
 
 
@@ -111,7 +111,10 @@ def run_arm(arm, args, summary, save, *, generator=None, selector='best', accoun
                     prompt = build_prompt(source.read_text(), parent['evaluation'])
                     (directory / 'prompt.txt').write_text(prompt)
                     generation_usage['estimated_cost_usd'] = None
-                    if generator == 'direct':
+                    if generator == 'direct' and getattr(args, 'direct_output', 'full') == 'patch-loop':
+                        generate_direct_loop(directory, prompt, model, args.timeout, session_timeout=args.agent_timeout,
+                                             prototype=args.prototype, trace=args.trace)
+                    elif generator == 'direct':
                         generate_direct(directory, prompt, model, args.timeout, generation_usage,
                                         output=getattr(args, 'direct_output', 'full'))
                     else:
@@ -292,10 +295,11 @@ def main():
                         help='target per arm; requests stop once recorded cost reaches it; the last request may overshoot')
     parser.add_argument('--timeout', type=float, default=300, help='direct model-call timeout in seconds')
     parser.add_argument('--agent-timeout', type=float, default=None,
-                        help='OpenCode session seconds; default: --timeout plus two full evaluator timeout budgets')
+                        help='OpenCode or patch-loop session seconds; default: --timeout plus two full evaluator timeout budgets')
     parser.add_argument('--output', type=Path, default=None, help='default: a fresh timestamped directory under runs/')
-    parser.add_argument('--direct-output', choices=['full', 'patch'], default='full',
-                        help='Direct delivery: complete scheduler (default) or a patch to the parent')
+    parser.add_argument('--direct-output', choices=['full', 'patch', 'patch-loop'], default='full',
+                        help='Direct delivery: complete scheduler (default), a patch to the parent, or patches '
+                             'evaluated and revised in one conversation until the model submits')
     parser.add_argument('--self-test', choices=['on', 'off'], default='on',
                         help='OpenCode may run ./evaluate (default); off removes the evaluator and simulator access')
     parser.add_argument('--resume', action='store_true',

@@ -8,9 +8,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from .config import ROOT, TRACE, default_agent_timeout
+from .evaluator import evaluate_scheduler
 from .worker import validate_code
 
 
@@ -188,8 +190,11 @@ def call_llm(directory, prompt, model, timeout, accounting, *, reasoning_effort=
             'output_cost_per_token': prices['output'] / 1e6,
             'cache_read_input_token_cost': prices['cache_read'] / 1e6,
             'cache_creation_input_token_cost': prices['cache_write'] / 1e6}})
-    (directory / 'prompt.txt').write_text(prompt)
-    kwargs = {'model': model, 'messages': [{'role': 'user', 'content': prompt}],
+    messages = prompt
+    if isinstance(prompt, str):
+        (directory / 'prompt.txt').write_text(prompt)
+        messages = [{'role': 'user', 'content': prompt}]
+    kwargs = {'model': model, 'messages': messages,
               'num_retries': 0, 'timeout': timeout}
     if reasoning_effort:
         kwargs['reasoning_effort'] = reasoning_effort
@@ -226,14 +231,18 @@ def call_llm(directory, prompt, model, timeout, accounting, *, reasoning_effort=
     return raw
 
 
+def extract_patch(raw):
+    match = re.search(r'```(?:diff|patch)?\s*\n(.*?)```', raw, re.DOTALL)
+    return match.group(1).strip() if match else raw.strip()
+
+
 def generate_direct(directory, prompt, model, timeout, accounting, *, output='full'):
     parent = (directory / 'scheduler.py').read_text() if output == 'patch' else None
     raw = call_llm(directory, render_direct_prompt(prompt, output=output), model, timeout, accounting,
                    reasoning_effort=os.getenv('DIRECT_REASONING_EFFORT'))
     if output == 'patch':
         from .patching import apply_scheduler_patch
-        match = re.search(r'```(?:diff|patch)?\s*\n(.*?)```', raw, re.DOTALL)
-        patch_text = match.group(1).strip() if match else raw.strip()
+        patch_text = extract_patch(raw)
         (directory / 'patch.txt').write_text(patch_text + '\n')
         # A patch that does not apply is an invalid candidate (ValueError), like unparsable code.
         code = apply_scheduler_patch(parent, patch_text).rstrip('\n')
@@ -242,6 +251,49 @@ def generate_direct(directory, prompt, model, timeout, accounting, *, output='fu
         code = match.group(1).strip() if match else raw.strip()
     (directory / 'scheduler.py').write_text(code + '\n')
     validate_code(code)
+
+
+def generate_direct_loop(directory, prompt, model, timeout, *, session_timeout, prototype=False, trace=TRACE):
+    """Direct patch delivery plus self-tests: patch, evaluate and revise in one conversation.
+
+    The billing proxy records every request; turns/ keeps every reply, tested version and result.
+    """
+    from .patching import apply_scheduler_patch
+    started = time.monotonic()
+    code = (directory / 'scheduler.py').read_text()
+    rendered = render_direct_prompt(prompt, output='patch') + f'''
+You may test and revise it within this session's {session_timeout:g}-second limit. After each patch,
+scheduler.py is updated and evaluated with the evaluation settings above, and you receive the result.
+The next patch must match the updated scheduler.py. A patch that cannot be applied leaves it unchanged.
+To finish, reply with only SUBMIT: the current scheduler.py is then evaluated independently.
+'''
+    (directory / 'prompt.txt').write_text(rendered)
+    messages = [{'role': 'user', 'content': rendered}]
+    # Like an OpenCode session, the loop ends at SUBMIT, the time limit or the budget.
+    while time.monotonic() - started < session_timeout:
+        turn = directory / 'turns' / f'{len(messages) // 2 + 1:03d}'
+        turn.mkdir(parents=True)
+        try:
+            raw = call_llm(turn, messages, model, timeout, {}, reasoning_effort=os.getenv('DIRECT_REASONING_EFFORT'))
+        except RuntimeError:
+            stop = directory / 'request-stop.json'
+            if stop.exists() and json.loads(stop.read_text())['reason'] == 'target':
+                break
+            raise
+        if raw.strip() == 'SUBMIT':
+            break
+        try:
+            candidate = validate_code(apply_scheduler_patch(code, extract_patch(raw)))
+        except (SyntaxError, ValueError) as exc:
+            result = f'Patch rejected; scheduler.py is unchanged. {type(exc).__name__}: {exc}'
+        else:
+            code = candidate
+            (directory / 'scheduler.py').write_text(code)
+            (turn / 'scheduler.py').write_text(code)
+            evaluation = evaluate_scheduler(turn / 'scheduler.py', prototype=prototype, trace=trace)
+            write_json(turn / 'eval.json', evaluation)
+            result = (turn / 'eval.json').read_text()  # the same report ./evaluate prints
+        messages += [{'role': 'assistant', 'content': raw}, {'role': 'user', 'content': result}]
 
 
 # OpenCode receives only these variables, as in the archived experiment drivers. Without

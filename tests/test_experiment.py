@@ -3,6 +3,7 @@ import argparse
 import os
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -559,6 +560,61 @@ class ExperimentTests(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         generators.generate_direct(directory, 'context', 'fake', 1, {}, output='patch')
+
+    def loop_run(self, base, replies, **limits):
+        """Run one patch-loop round through run_arm and the billing proxy; score = the value in the code."""
+        from src.accounting import Accounting
+        from tests.test_accounting import PRICES, FakeProvider
+        from tests.test_patching import SOURCE
+        provider = FakeProvider([(200, json.dumps({
+            'id': 'x', 'object': 'chat.completion', 'created': 0, 'model': 'gpt-6.1-sol',
+            'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': text}}],
+            'usage': {'prompt_tokens': 1000, 'completion_tokens': 100, 'total_tokens': 1100}}).encode(),
+            'application/json') for text in replies])
+        (base / 'src').mkdir()
+        (base / 'src/seed.py').write_text(SOURCE)
+
+        def evaluate(path, **kwargs):
+            score = int(re.search(r'value = (\d+)', path.read_text()).group(1))
+            return {'ok': True, 'score': score, 'scale_results': {}, 'scales': [], 'trace': 'hard.csv',
+                    'params': {}}
+
+        args = argparse.Namespace(output=base / 'out', iterations=1, budget_usd=limits.get('budget', 5), timeout=30,
+                               agent_timeout=limits.get('session', 2100), prototype=False, trace=TRACE,
+                               direct_output='patch-loop')
+        accountant = Accounting(args.output, provider.url, 'key', {'gpt-6.1-sol': PRICES}, target=args.budget_usd)
+        summary = {'arms': {}}
+        with accountant.serve() as proxy, patch('src.run.evaluate_scheduler', side_effect=evaluate), \
+             patch('src.generators.evaluate_scheduler', side_effect=evaluate), patch('src.run.ROOT', base), \
+             patch('src.run.build_prompt', return_value='task'), \
+             patch.dict('os.environ', {'DIRECT_MODEL': 'openai/gpt-6.1-sol', 'DIRECT_REASONING_EFFORT': 'medium',
+                                       'OPENAI_API_KEY': 'proxy', 'OPENAI_BASE_URL': proxy, 'OPENAI_API_BASE': proxy}):
+            run.run_arm('direct', args, summary, lambda: None, accountant=accountant)
+        return summary['arms']['direct'], [json.loads(r)['messages'] for r in provider.received]
+
+    def test_patch_loop_returns_each_result_and_submits_the_current_version(self):
+        from tests.test_patching import change
+        with tempfile.TemporaryDirectory() as temp:
+            arm, sent = self.loop_run(Path(temp), [change(100, 60), change(100, 50), change(60, 70), 'SUBMIT'])
+            row = arm['trajectory'][-1]
+            self.assertEqual([len(m) for m in sent], [1, 3, 5, 7])
+            self.assertTrue(sent[0][0]['content'].startswith(generators.render_direct_prompt('task', output='patch')))
+            self.assertEqual(json.loads(sent[1][2]['content'])['score'], 60)
+            self.assertIn('Patch rejected; scheduler.py is unchanged.', sent[2][4]['content'])
+            self.assertEqual(json.loads(sent[3][6]['content'])['score'], 70)
+            # The current version is submitted, not the best one tested; only it can enter the pool.
+            self.assertEqual((row['score'], row['status'], len(arm['trajectory'])), (70, 'improved', 2))
+            self.assertEqual(row['model_invocations'], 4)
+            self.assertAlmostEqual(row['estimated_cost_usd'], 4 * (1000 * 2 + 100 * 10) / 1e6)
+
+    def test_patch_loop_keeps_the_current_version_at_the_budget_and_time_limit(self):
+        from tests.test_patching import change
+        with tempfile.TemporaryDirectory() as temp:
+            arm, sent = self.loop_run(Path(temp), [change(100, 60)], budget=.003)
+            self.assertEqual((arm['trajectory'][-1]['score'], arm['stop_reason'], len(sent)), (60, 'budget', 1))
+        with tempfile.TemporaryDirectory() as temp:
+            arm, sent = self.loop_run(Path(temp), [change(100, 60)], session=1e-9)
+            self.assertEqual((arm['trajectory'][-1]['status'], len(sent)), ('unchanged', 0))
 
     def test_opencode_session_cut_at_target_keeps_its_edit(self):
         with tempfile.TemporaryDirectory() as temp:
